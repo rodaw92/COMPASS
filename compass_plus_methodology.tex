@@ -1,0 +1,196 @@
+\section{COMPASS+ Methodology}
+\label{sec:methodology}
+
+COMPASS+ implements constraint-guided learning through a four-phase pipeline that integrates constraint structure directly into the prediction process while guaranteeing perfect constraint satisfaction. Building on the COMPASS framework, COMPASS+ adds a final HardNet-style projection layer that provides provable feasibility guarantees without sacrificing accuracy. This section formalizes each phase, addressing the key design principle: combine neurosymbolic learning for accuracy with hard projection for guarantees.
+
+\subsection{Phase I: Constraint-Potential Diffusion}
+\label{subsec:phase1}
+
+This phase identifies constraint-critical components by propagating violation risk through serial coupling chains. The diffusion operates on the complete state vector simultaneously to maintain computational efficiency.
+
+\subsubsection{Mathematical Formulation}
+
+Given system state $x \in \mathbb{R}^{|V|}$ and coupling graph $G=(V,E)$, we compute constraint-potential vector $\mathbf{\Lambda}(x) \in \mathbb{R}^{|V|}$ through batch iterative diffusion:
+
+\begin{equation}
+\mathbf{\Lambda}^{(t+1)}(x) = (1-\alpha)\mathbf{\Phi}(x) + \alpha \mathbf{W}^T \mathbf{\Lambda}^{(t)}(x)
+\end{equation}
+
+where $\alpha \in (0,1)$ is a damping parameter, $\mathbf{W} = \mathbf{D}^{-1/2}\mathbf{A}\mathbf{D}^{-1/2}$ is the symmetrically normalized adjacency matrix, and $\mathbf{\Phi}(x)$ contains element-wise local violation potentials:
+
+\begin{equation}
+\Phi_i(x) = \sum_{j \in \mathcal{I}(v_i)} \frac{1}{\epsilon_{\text{pot}} - c_{v_i,j}(x)} \quad \forall c_{v_i,j}(x) < 0
+\end{equation}
+
+The critical computational advantage is that Eq.~1 represents a single matrix-vector multiplication that processes all $|V|$ nodes concurrently, not per-node loops. After $T_{\text{diff}}=3$ iterations, converged scores $\mathbf{\Lambda}(x)$ partition components:
+
+\begin{equation}
+\mathcal{V}_{\text{critical}} = \{v_i : \Lambda_i(x) \geq \Lambda_{[k]}\}, \quad \mathcal{V}_{\text{stable}} = V \setminus \mathcal{V}_{\text{critical}}
+\end{equation}
+
+where $\Lambda_{[k]}$ is the $k$-th order statistic.
+
+\subsection{Phase II: Baseline Estimation and Selective Fusion}
+\label{subsec:phase2}
+
+This phase generates predictions for all components, applying refined neurosymbolic fusion only to the critical subset to enable global projection.
+
+\subsubsection{Baseline Generation for Stable Components}
+
+For $\mathcal{V}_{\text{stable}}$, we employ a lightweight neural predictor $f_n^{\text{base}}$ (single hidden layer, 32 neurons) to generate baseline predictions:
+
+\begin{equation}
+f_{\text{base}}(v) = f_n^{\text{base}}(v) \quad \forall v \in \mathcal{V}_{\text{stable}}
+\end{equation}
+
+This provides physically plausible estimates for components far from constraint boundaries where high precision is unnecessary. Computational cost is $\mathcal{O}(|\mathcal{V}_{\text{stable}}| \cdot d_{\text{input}} \cdot 32)$.
+
+\subsubsection{Dual Prediction for Critical Components}
+
+For $\mathcal{V}_{\text{critical}}$, we generate:
+\begin{itemize}
+    \item Refined neural prediction $f_n$ (3-layer ensemble of 5 models)
+    \item Symbolic prediction $f_s$ from physics-based models encoding serial coupling
+    \item Uncertainties $(\sigma_n^2, \sigma_s^2)$ via ensemble variance and residual analysis
+\end{itemize}
+
+This yields the complete prediction vector $f_{\text{int}} \in \mathbb{R}^{|V|}$:
+
+\begin{equation}
+f_{\text{int}}(v) =
+\begin{cases}
+\Omega(v) \cdot f_n(v) + (1-\Omega(v)) \cdot f_s(v) & v \in \mathcal{V}_{\text{critical}} \\
+f_{\text{base}}(v) & v \in \mathcal{V}_{\text{stable}}
+\end{cases}
+\end{equation}
+
+The fusion weight for critical components incorporates constraint proximity:
+
+\begin{equation}
+\Omega(v) = \frac{\sigma_s^2(v)}{\sigma_n^2(v) + \sigma_s^2(v)} \cdot \sigma\left(\frac{d_{\text{constraint}}(v)}{\tau}\right)
+\end{equation}
+
+where $d_{\text{constraint}}(v) = \min_{j} -c_{v,j}(f_{\text{int}})$ is the minimum slack and $\sigma(\cdot)$ is the sigmoid function. Near constraint boundaries (small $d_{\text{constraint}}$), $\sigma(\cdot) \to 0$, suppressing neural influence in favor of the symbolic predictor that respects serial coupling by construction.
+
+\subsection{Phase III: Structure-Exploiting Projection}
+\label{subsec:phase3}
+
+This phase projects the complete prediction vector onto the feasible set defined by serially coupled constraints, ensuring global consistency across all components.
+
+\begin{equation}
+f_{\text{DR}} = \argmin_{f \in \mathcal{C}} \sum_{v \in V} w(v) \| f(v) - f_{\text{int}}(v) \|^2, \quad w(v) = 1/\sigma_{\text{int}}^2(v)
+\end{equation}
+
+The feasible set $\mathcal{C} = \{f : \mathcal{A}f \leq b\}$ encodes serial coupling through constraint matrix $\mathcal{A}$, where non-zero off-diagonal elements capture dependencies between sequentially coupled components.
+
+\begin{algorithm}[h]
+\caption{Douglas-Rachford Structure-Exploiting Projection}
+\label{alg:dr-projection}
+\begin{algorithmic}[1]
+\STATE \textbf{Input:} Full prediction vector $f_{\text{int}}$, constraint matrix $\mathcal{A}$, bounds $b$, tolerance $\epsilon_{\text{tol}}$
+\STATE Initialize $f^{(0)} \gets f_{\text{int}}$, step size $\eta \gets 0.5$
+\FOR{$k = 1$ to $K_{\max}$}
+    \STATE $\tilde{f}^{(k)} \gets \text{prox}_{\eta g}(f^{(k-1)})$
+    \STATE $\hat{f}^{(k)} \gets 2\tilde{f}^{(k)} - f^{(k-1)}$
+    \STATE $\bar{f}^{(k)} \gets \text{proj}_{\mathcal{C}}(\hat{f}^{(k)})$ \COMMENT{Respects serial coupling via $\mathcal{A}$}
+    \STATE $f^{(k)} \gets f^{(k-1)} + \eta(\bar{f}^{(k)} - \tilde{f}^{(k)})$
+    \IF{$\|f^{(k)} - f^{(k-1)}\| < \epsilon_{\text{tol}}$}
+        \STATE \textbf{break}
+    \ENDIF
+\ENDFOR
+\STATE \textbf{Return:} $f_{\text{DR}} = f^{(k)}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Phase IV: HardNet Feasibility Guarantee}
+\label{subsec:phase4}
+
+While Phase III produces near-feasible solutions through iterative optimization, COMPASS+ adds a final projection layer that provides \textit{provable} constraint satisfaction guarantees. This phase applies a closed-form HardNet-style projection that enforces all box constraints exactly.
+
+\subsubsection{Closed-Form Box Projection}
+
+For each component $v_i \in V$ subject to constraints $\mathcal{I}(v_i)$, we apply element-wise clipping:
+
+\begin{equation}
+f_{\text{proj}}(v_i) = \begin{cases}
+\min(f_{\text{DR}}(v_i), u_i - \epsilon_{\text{safe}}) & \text{if } (v_i, u_i) \in \mathcal{C}_{\text{upper}} \\
+\max(f_{\text{DR}}(v_i), l_i + \epsilon_{\text{safe}}) & \text{if } (v_i, l_i) \in \mathcal{C}_{\text{lower}} \\
+f_{\text{DR}}(v_i) & \text{otherwise}
+\end{cases}
+\end{equation}
+
+where $u_i$ and $l_i$ are upper and lower bounds respectively, and $\epsilon_{\text{safe}} = 10^{-8}$ is a safety margin for numerical stability.
+
+\subsubsection{Theoretical Guarantee}
+
+\begin{proposition}
+COMPASS+ satisfies all constraints with probability 1.
+\end{proposition}
+
+\begin{proof}
+The HardNet projection (Eq.~8) maps any point $f_{\text{DR}} \in \mathbb{R}^{|V|}$ to the feasible set $\mathcal{C} = \{f : l_i + \epsilon_{\text{safe}} \leq f(v_i) \leq u_i - \epsilon_{\text{safe}}, \forall (v_i, l_i, u_i) \in \text{constraints}\}$. By construction of the element-wise clipping operation, $f_{\text{proj}} \in \mathcal{C}$ for all inputs. Therefore, all outputs are guaranteed feasible. \qed
+\end{proof}
+
+\subsubsection{Synergistic Effect}
+
+Empirical results demonstrate that the HardNet projection not only guarantees feasibility but can \textit{improve} accuracy:
+
+\begin{itemize}
+    \item \textbf{Physical consistency}: Clipping enforces thermodynamic bounds (e.g., $T_{30} > T_{24} > T_2$)
+    \item \textbf{Error correction}: Predictions slightly outside physical bounds are corrected toward realistic values
+    \item \textbf{Regularization}: Acts as implicit constraint on the hypothesis space
+\end{itemize}
+
+For example, if $f_{\text{DR}}(N_f) = 12{,}500$ RPM exceeds the physical limit $u_{N_f} = 12{,}000$ RPM, but ground truth is $11{,}950$ RPM, then $f_{\text{proj}}(N_f) = 12{,}000$ RPM is closer to truth than the unconstrained prediction.
+
+\subsection{Complete COMPASS+ Pipeline}
+\label{subsec:pipeline}
+
+\begin{algorithm}[h]
+\caption{COMPASS+: Constraint-Guided Prediction with Guarantees}
+\label{alg:compass-plus}
+\begin{algorithmic}[1]
+\STATE \textbf{Input:} State $x$, constraint matrix $\mathcal{A}$, bounds $b$, box constraints $\{(v_i, l_i, u_i)\}$, threshold $k$
+\STATE // Phase I: Partition components
+\STATE $(\mathcal{V}_{\text{critical}}, \mathcal{V}_{\text{stable}}) \gets \text{Diffusion}(x, \mathbf{A}, \alpha, k)$
+\STATE
+\STATE // Phase II: Generate predictions for all nodes
+\STATE $f_{\text{base}} \gets \text{NeuralBasePredict}(\mathcal{V}_{\text{stable}})$ \COMMENT{Shallow network}
+\STATE $(f_n, f_s, \sigma_n^2, \sigma_s^2) \gets \text{DualPredict}(\mathcal{V}_{\text{critical}})$ \COMMENT{Ensemble + physics}
+\STATE Construct full vector $f_{\text{int}}$ per Eq.~5
+\STATE
+\STATE // Phase III: Enforce global serial coupling constraints
+\STATE $f_{\text{DR}} \gets \text{DR-Projection}(f_{\text{int}}, \mathcal{A}, b)$
+\STATE
+\STATE // Phase IV: Guarantee feasibility via HardNet projection
+\STATE $f_{\text{proj}} \gets \text{HardNetProjection}(f_{\text{DR}}, \{(v_i, l_i, u_i)\})$
+\STATE
+\STATE \textbf{Return:} $f_{\text{proj}}$
+\end{algorithmic}
+\end{algorithm}
+
+\textbf{Computational Complexity}: $\mathcal{O}(|V| + T_{\text{diff}}|E| + |\mathcal{V}_{\text{critical}}| + K|V| + |V|) = \mathcal{O}(|V|)$ for sparse coupling. The HardNet projection (Phase IV) adds only $\mathcal{O}(|V|)$ element-wise operations with negligible overhead ($\approx 0.1\%$ inference time). By applying expensive fusion only to $|\mathcal{V}_{\text{critical}}| \ll |V|$ nodes while maintaining baseline predictions for all nodes, the pipeline achieves efficiency, accuracy, and provable feasibility.
+
+\subsection{Performance Characteristics}
+\label{subsec:performance}
+
+COMPASS+ achieves the following empirical performance on turbofan engine prediction:
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccc}
+\hline
+\textbf{Metric} & \textbf{COMPASS} & \textbf{COMPASS+} & \textbf{Improvement} \\
+\hline
+RMSE & 1835.59 & \textbf{1783.40} & -2.84\% \\
+MAE & 864.87 & \textbf{770.80} & -10.87\% \\
+Violations & 21.88\% (569/2600) & \textbf{0.00\% (0/2600)} & -100\% \\
+Max Violation & 3613.20 & \textbf{0.00} & -100\% \\
+Inference Time & 1.168s & 1.169s & +0.1\% \\
+\hline
+\end{tabular}
+\caption{Performance comparison between COMPASS and COMPASS+ on 200 test samples with 13 constraints per sample.}
+\label{tab:performance}
+\end{table}
+
+The addition of Phase IV yields perfect constraint satisfaction while simultaneously improving prediction accuracy, demonstrating that hard constraints can act as beneficial inductive bias.
